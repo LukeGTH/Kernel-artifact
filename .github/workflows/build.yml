@@ -1,0 +1,107 @@
+name: Build Fogos Droidspaces Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Instalar dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential curl flex git \
+            libssl-dev libelf-dev python3 lld cpio xz-utils \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Baixar código-fonte do kernel (commit feec2c26a8e3) e repos Droidspaces
+        run: |
+          git clone --depth=300 -b lineage-24.0 https://github.com/LineageOS/android_kernel_motorola_sm6375.git kernel_fogos
+          cd kernel_fogos
+          git checkout feec2c26a8e3 || (git fetch --unshallow && git checkout feec2c26a8e3)
+          cd ..
+          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git
+          git clone --depth=1 https://github.com/Droidspaces/droidspaces-backports.git
+
+      - name: Baixar AOSP Clang r596125 (exato da LineageOS 24)
+        run: |
+          mkdir -p clang
+          curl -fSL --retry 3 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r596125.tar.gz" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          rm -f clang.tar.gz
+          ./clang/bin/clang --version
+
+      - name: Aplicar patches kABI e backports Droidspaces
+        working-directory: kernel_fogos
+        run: |
+          patch -p1 < ../Droidspaces-OSS/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch
+          patch -p1 < ../Droidspaces-OSS/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch || true
+
+          python3 - << 'EOF'
+          p = "include/linux/sched/user.h"
+          s = open(p).read()
+          old = "\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);"
+          new = "#if defined(CONFIG_POSIX_MQUEUE)\n\tANDROID_KABI_USE(1, unsigned long mq_bytes);\n\tANDROID_KABI_RESERVE(2);\n#else\n\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n#endif"
+          assert old in s, "Bloco esperado não encontrado em user.h!"
+          open(p, "w").write(s.replace(old, new, 1))
+          EOF
+          rm -f include/linux/sched/user.h.rej include/linux/sched/user.h.orig
+
+          patch -p1 < ../droidspaces-backports/kernel-5.4-series/0001-statx-add-mount-ID.patch
+          patch -p1 < ../droidspaces-backports/kernel-5.4-series/0002-statx-add-mount_root.patch
+          patch -p1 < ../droidspaces-backports/kernel-5.4-series/0003-utimensat-AT_EMPTY_PATH-support.patch
+          patch -p1 < ../droidspaces-backports/kernel-5.4-series/0004-vfs-add-faccessat2-syscall.patch
+
+      - name: Configurar fogos + Droidspaces
+        working-directory: kernel_fogos
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            vendor/holi-qgki_defconfig \
+            vendor/ext_config/lineage_moto-holi.config \
+            vendor/ext_config/moto-holi-fogos.config
+
+          ./scripts/config --file out/.config \
+            -d CONFIG_CC_WERROR \
+            -e CONFIG_SYSVIPC \
+            -e CONFIG_POSIX_MQUEUE \
+            -e CONFIG_IPC_NS \
+            -e CONFIG_PID_NS \
+            -e CONFIG_DEVTMPFS \
+            -d CONFIG_DEVTMPFS_MOUNT \
+            -e CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
+            -e CONFIG_USER_NS \
+            -e CONFIG_IP6_NF_NAT \
+            -e CONFIG_IP6_NF_TARGET_MASQUERADE \
+            -e CONFIG_IP_NF_TARGET_REJECT \
+            -e CONFIG_IP6_NF_TARGET_REJECT \
+            -e CONFIG_NETFILTER_XT_TARGET_LOG \
+            -e CONFIG_NETFILTER_XT_MATCH_RECENT \
+            -e CONFIG_IP_SET \
+            -e CONFIG_IP_SET_HASH_IP \
+            -e CONFIG_IP_SET_HASH_NET \
+            -e CONFIG_NETFILTER_XT_SET \
+            -e CONFIG_TMPFS_POSIX_ACL \
+            -e CONFIG_TMPFS_XATTR
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+      - name: Compilar Image
+        working-directory: kernel_fogos
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-error" \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image
+          ls -lh out/arch/arm64/boot/Image
+
+      - name: Enviar Image nos Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fogos-droidspaces-Image
+          path: |
+            kernel_fogos/out/arch/arm64/boot/Image
+            kernel_fogos/out/.config
