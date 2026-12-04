@@ -33,7 +33,7 @@ jobs:
           rm -f clang.tar.gz
           ./clang/bin/clang --version
 
-      - name: Aplicar patches kABI e backports Droidspaces
+      - name: Aplicar patches kABI e backports ABI-safe
         working-directory: kernel_fogos
         run: |
           patch -p1 < ../Droidspaces-OSS/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch
@@ -53,6 +53,60 @@ jobs:
           patch -p1 < ../droidspaces-backports/kernel-5.4-series/0002-statx-add-mount_root.patch
           patch -p1 < ../droidspaces-backports/kernel-5.4-series/0003-utimensat-AT_EMPTY_PATH-support.patch
           patch -p1 < ../droidspaces-backports/kernel-5.4-series/0004-vfs-add-faccessat2-syscall.patch
+
+          # Preservar struct kstat intacta em include/linux/stat.h (kABI-safe)
+          git checkout -- include/linux/stat.h
+
+          python3 - << 'EOF'
+          import re
+          p = "fs/stat.c"
+          s = open(p).read()
+
+          s, n = re.subn(
+              r"int vfs_statx\(int dfd, const char __user \*filename, int flags,\s+struct kstat \*stat, u32 request_mask\)",
+              "static int __vfs_statx_mnt(int dfd, const char __user *filename, int flags,\n\t\t\t   struct kstat *stat, u32 request_mask, u64 *mnt_id)",
+              s,
+              count=1,
+          )
+          assert n == 1, "vfs_statx header not found"
+
+          old_mnt = "\tstat->mnt_id = real_mount(path.mnt)->mnt_id;\n\tstat->result_mask |= STATX_MNT_ID;"
+          new_mnt = "\tif (mnt_id) {\n\t\t*mnt_id = real_mount(path.mnt)->mnt_id;\n\t\tstat->result_mask |= STATX_MNT_ID;\n\t}"
+          assert old_mnt in s, "stat->mnt_id block not found"
+          s = s.replace(old_mnt, new_mnt, 1)
+
+          old_exp = "out:\n\treturn error;\n}\nEXPORT_SYMBOL(vfs_statx);"
+          new_exp = (
+              "out:\n\treturn error;\n}\n\n"
+              "int vfs_statx(int dfd, const char __user *filename, int flags,\n"
+              "\t      struct kstat *stat, u32 request_mask)\n"
+              "{\n\treturn __vfs_statx_mnt(dfd, filename, flags, stat, request_mask, NULL);\n}\n"
+              "EXPORT_SYMBOL(vfs_statx);"
+          )
+          assert old_exp in s, "EXPORT_SYMBOL(vfs_statx) block not found"
+          s = s.replace(old_exp, new_exp, 1)
+
+          old_cp_sig = "cp_statx(const struct kstat *stat, struct statx __user *buffer)"
+          new_cp_sig = "cp_statx(const struct kstat *stat, struct statx __user *buffer, u64 mnt_id)"
+          assert old_cp_sig in s, "cp_statx sig not found"
+          s = s.replace(old_cp_sig, new_cp_sig, 1)
+
+          old_cp_mnt = "\ttmp.stx_mnt_id = stat->mnt_id;"
+          new_cp_mnt = "\ttmp.stx_mnt_id = mnt_id;"
+          assert old_cp_mnt in s, "tmp.stx_mnt_id not found"
+          s = s.replace(old_cp_mnt, new_cp_mnt, 1)
+
+          idx = s.index("SYSCALL_DEFINE5(statx,")
+          head, tail = s[:idx], s[idx:]
+          assert "\tstruct kstat stat;\n\tint error;" in tail, "statx locals not found"
+          assert "error = vfs_statx(dfd, filename, flags, &stat, mask);" in tail, "statx call not found"
+          assert "return cp_statx(&stat, buffer);" in tail, "statx return not found"
+          tail = tail.replace("\tstruct kstat stat;\n\tint error;", "\tstruct kstat stat;\n\tu64 mnt_id = 0;\n\tint error;", 1)
+          tail = tail.replace("error = vfs_statx(dfd, filename, flags, &stat, mask);", "error = __vfs_statx_mnt(dfd, filename, flags, &stat, mask, &mnt_id);", 1)
+          tail = tail.replace("return cp_statx(&stat, buffer);", "return cp_statx(&stat, buffer, mnt_id);", 1)
+
+          open(p, "w").write(head + tail)
+          EOF
 
       - name: Configurar fogos + Droidspaces
         working-directory: kernel_fogos
@@ -87,7 +141,6 @@ jobs:
             -e CONFIG_TMPFS_XATTR
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          grep -E "SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|DEVTMPFS|USER_NS|CFS_BANDWIDTH|CGROUP_PIDS|THINLTO|CFI_CLANG" out/.config
 
       - name: Compilar Image
         working-directory: kernel_fogos
