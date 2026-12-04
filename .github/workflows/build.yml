@@ -27,7 +27,8 @@ jobs:
       - name: Baixar AOSP Clang r596125 (exato da LineageOS 24)
         run: |
           mkdir -p clang
-          curl -fSL --retry 3 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r596125.tar.gz" -o clang.tar.gz
+          curl -fSL --retry 3 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz" -o clang.tar.gz \
+            || curl -fSL --retry 3 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/9244a5652b645a45d3d177696673431f2ca4d12f/clang-r596125.tar.gz" -o clang.tar.gz
           tar -xzf clang.tar.gz -C clang
           rm -f clang.tar.gz
           ./clang/bin/clang --version
@@ -86,6 +87,7 @@ jobs:
             -e CONFIG_TMPFS_XATTR
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E "SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|DEVTMPFS|USER_NS|CFS_BANDWIDTH|CGROUP_PIDS|THINLTO|CFI_CLANG" out/.config
 
       - name: Compilar Image
         working-directory: kernel_fogos
